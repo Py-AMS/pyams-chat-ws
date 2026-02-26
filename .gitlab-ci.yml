@@ -11,24 +11,17 @@ cache:
         - eggs/
         - parts/
 
-before_script:
-    - apt update && apt install -y iputils-ping
-    - ping -c 1 -W 1 172.17.0.1 && export http_proxy=http://172.17.0.1:3128/
-    - ping -c 1 -W 1 172.17.0.1 && export HTTP_PROXY=http://172.17.0.1:3128/
-    - ping -c 1 -W 1 172.17.0.1 && export https_proxy=http://172.17.0.1:3128/
-    - ping -c 1 -W 1 172.17.0.1 && export HTTPS_PROXY=http://172.17.0.1:3128/
-
 bootstrap:
     stage: .pre
     script:
-        - pip install pip==22.3.1 setuptools==65.6.3 zc.buildout==3.0.1 zc.recipe.egg==2.0.7
+        - pip install pip==24.0 setuptools==68.0.0 zc.buildout==3.2.0 zc.recipe.egg==2.0.7
         - buildout
 
 pylint:
     stage: quality
     allow_failure: true
     script:
-        - pip install pylint-exit anybadge zc.buildout==3.0.1
+        - pip install pylint-exit anybadge zc.buildout==3.2.0
         - buildout
         - mkdir ./pylint
         - ./bin/pylint src/pyams_chat_ws/ | tee ./pylint/pylint.log || pylint-exit $?
@@ -42,7 +35,7 @@ pylint:
 build-3.7:
     stage: build
     script:
-        - pip install zc.buildout==3.0.1
+        - pip install zc.buildout==3.2.0
         - buildout setup setup.py clean --all sdist
     artifacts:
         paths:
@@ -54,7 +47,7 @@ build-3.7:
 dist-3.7:
     stage: dist
     script:
-        - pip install pip==22.3.1 setuptools==65.6.3 zc.buildout==3.0.1 zc.recipe.egg==2.0.7
+        - pip install pip==24.0 setuptools==68.0.0 zc.buildout==3.2.0 zc.recipe.egg==2.0.7
         - buildout
         - buildout setup setup.py sdist bdist_wheel
         - pip install twine
@@ -73,7 +66,7 @@ dist-3.8:
     stage: dist
     image: python:3.8
     script:
-        - pip install pip==22.3.1 setuptools==65.6.3 zc.buildout==3.0.1 zc.recipe.egg==2.0.7
+        - pip install pip==24.2 setuptools==68.0.0 zc.buildout==3.2.0 zc.recipe.egg==2.0.7
         - buildout
         - buildout setup setup.py bdist_wheel
         - pip install twine
@@ -92,7 +85,7 @@ dist-3.9:
     stage: dist
     image: python:3.9
     script:
-        - pip install pip==22.3.1 setuptools==65.6.3 zc.buildout==3.0.1 zc.recipe.egg==2.0.7
+        - pip install pip==24.2 setuptools==75.1.0 zc.buildout==4.1.12 zc.recipe.egg==3.0.0
         - buildout
         - buildout setup setup.py bdist_wheel
         - pip install twine
@@ -111,7 +104,7 @@ dist-3.10:
     stage: dist
     image: python:3.10
     script:
-        - pip install pip==22.3.1 setuptools==65.6.3 zc.buildout==3.0.1 zc.recipe.egg==2.0.7
+        - pip install pip==24.2 setuptools==75.1.0 zc.buildout==4.1.12 zc.recipe.egg==3.0.0
         - buildout
         - buildout setup setup.py bdist_wheel
         - pip install twine
@@ -130,7 +123,26 @@ dist-3.11:
     stage: dist
     image: python:3.11
     script:
-        - pip install pip==22.3.1 setuptools==65.6.3 zc.buildout==3.0.1 zc.recipe.egg==2.0.7
+        - pip install pip==24.2 setuptools==80.9.0 zc.buildout==4.1.12 zc.recipe.egg==3.0.0
+        - buildout
+        - buildout setup setup.py bdist_wheel
+        - pip install twine
+        - twine upload --skip-existing dist/*
+    variables:
+        TWINE_USERNAME: $PYPI_USERNAME
+        TWINE_PASSWORD: $PYPI_PASSWORD
+    only:
+        refs:
+            - tags
+    except:
+        variables:
+            - $PYPI_UPLOAD_DISABLED
+
+dist-3.12:
+    stage: dist
+    image: python:3.12
+    script:
+        - pip install pip==25.0.1 setuptools==80.9.0 zc.buildout==4.1.12 zc.recipe.egg==3.0.0
         - buildout
         - buildout setup setup.py bdist_wheel
         - pip install twine
