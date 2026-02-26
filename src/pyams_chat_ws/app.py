@@ -132,33 +132,35 @@ class ChatApp(Starlette):
             except ValueError:
                 return
         if message:
-            async with self.sessions_lock:
-                principals = set(message.get('target', {}).get('principals', []))
-                for session in self.sessions.values():
-                    LOGGER.debug(f"  > checking session: {session}")
-                    # don't send messages to other hosts
-                    if session['host'] != message.get('host'):
-                        continue
-                    # don't send messages to message emitter
-                    if session['principal_id'] == message.get('source', {}).get('id'):
-                        continue
-                    # filter message targets
-                    try:
-                        if set(session['context']['principal']['principals']) & principals:
-                            LOGGER.debug(f"  > sending message: {message}")
-                            await session['ws'].send_json(message)
-                    except KeyError:
-                        continue
-            # update Redis notifications queue
-            cache_key = self.config.get('notifications_key')
-            if cache_key:
-                cache_key = f"{cache_key}::{message.get('host', '--')}"
-                cache_length = self.config.get('notifications_length', 50)
-                LOGGER.debug(f"   > adding message to Redis queue {cache_key}")
-                async with self.redis.pipeline(transaction=True) as pipe:
-                    await pipe \
-                        .lpush(cache_key, json.dumps(message)) \
-                        .ltrim(cache_key, 0, cache_length - 1) \
-                        .execute()
-                data = await self.redis.lrange(cache_key, 0, -1)
-                LOGGER.debug(f"   < Redis queue: {len(data)} messages")
+            clean_message = message.copy()
+            principals = set(clean_message.pop('target', {}).get('principals', []))
+            if principals:
+                async with self.sessions_lock:
+                    for session in self.sessions.values():
+                        LOGGER.debug(f"  > checking session: {session}")
+                        # don't send messages to other hosts
+                        if session['host'] != clean_message.get('host'):
+                            continue
+                        # don't send messages to message emitter
+                        if session['principal_id'] == clean_message.get('source', {}).pop('id', None):
+                            continue
+                        # filter message targets
+                        try:
+                            if set(session['context']['principal']['principals']) & principals:
+                                LOGGER.debug(f"  > sending message: {clean_message}")
+                                await session['ws'].send_json(clean_message)
+                        except KeyError:
+                            continue
+                # update Redis notifications queue
+                cache_key = self.config.get('notifications_key')
+                if cache_key:
+                    cache_key = f"{cache_key}::{message.get('host', '--')}"
+                    cache_length = self.config.get('notifications_length', 50)
+                    LOGGER.debug(f"   > adding message to Redis queue {cache_key}")
+                    async with self.redis.pipeline(transaction=True) as pipe:
+                        await pipe \
+                            .lpush(cache_key, json.dumps(message)) \
+                            .ltrim(cache_key, 0, cache_length - 1) \
+                            .execute()
+                    data = await self.redis.lrange(cache_key, 0, -1)
+                    LOGGER.debug(f"   < Redis queue: {len(data)} messages")
