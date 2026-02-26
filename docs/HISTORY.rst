@@ -1,6 +1,11 @@
 Changelog
 =========
 
+2.0.2
+-----
+ - removed principals IDs from notifications messages
+ - added support for Python 3.12
+
 2.0.1
 -----
  - added asyncio context manager to application
