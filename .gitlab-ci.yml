@@ -1,158 +1,60 @@
-image: python:3.7
+# GitLab CI — PyAMS_chat_ws
+#
+# `pyams_chat_ws` is a pure Python package (no JavaScript build): its static
+# resources are stored in the sources and packaged as is.
+#
+# Pipeline:
+#   - dist    : Python packaging (sdist + wheel) — all pipelines
+#   - deploy  : PyPI publishing with Twine — tags only
+#
+# PyPI publishing: CI/CD variables `PYPI_USERNAME` / `PYPI_PASSWORD`
+# (can be disabled via the `PYPI_UPLOAD_DISABLED` variable).
 
 stages:
-    - quality
-    - build
     - dist
+    - deploy
 
-cache:
-    paths:
-        - bin/
-        - eggs/
-        - parts/
-
-bootstrap:
-    stage: .pre
+# ---------------------------------------------------------------------------
+# Build the Python packages (sdist + wheel) on every pipeline.
+# The wheel is "pure Python" (py3-none-any): a single build serves every
+# supported Python version (3.9 → 3.15).
+# ---------------------------------------------------------------------------
+package:
+    stage: dist
+    image: python:3.13
+    needs: []
     script:
-        - pip install pip==24.0 setuptools==68.0.0 zc.buildout==3.2.0 zc.recipe.egg==2.0.7
-        - buildout
-
-pylint:
-    stage: quality
-    allow_failure: true
-    script:
-        - pip install pylint-exit anybadge zc.buildout==3.2.0
-        - buildout
-        - mkdir ./pylint
-        - ./bin/pylint src/pyams_chat_ws/ | tee ./pylint/pylint.log || pylint-exit $?
-        - PYLINT_SCORE=$(sed -n 's/^Your code has been rated at \([-0-9.]*\)\/.*/\1/p' ./pylint/pylint.log)
-        - anybadge --label=Pylint --file=./pylint/pylint.svg --value=$PYLINT_SCORE pylint
-        - echo "Pylint score is $PYLINT_SCORE"
+        - python -m pip install --upgrade pip
+        - pip install build twine
+        - python -m build
+        - twine check dist/*
     artifacts:
         paths:
-            - ./pylint/
+            - dist/
+        expire_in: 1 month
 
-build-3.7:
-    stage: build
+# ---------------------------------------------------------------------------
+# Publish the packages built by `package` to PyPI with Twine.
+# CI/CD variables `PYPI_USERNAME` / `PYPI_PASSWORD`; can be disabled through the
+# `PYPI_UPLOAD_DISABLED` variable. `--skip-existing` makes a re-run harmless.
+# ---------------------------------------------------------------------------
+pypi-upload:
+    stage: deploy
+    image: python:3.13
+    dependencies:
+        - package
+    needs:
+        - job: package
+          artifacts: true
     script:
-        - pip install zc.buildout==3.2.0
-        - buildout setup setup.py clean --all sdist
-    artifacts:
-        paths:
-            - ./dist
-    only:
-        refs:
-            - tags
-
-dist-3.7:
-    stage: dist
-    script:
-        - pip install pip==24.0 setuptools==68.0.0 zc.buildout==3.2.0 zc.recipe.egg==2.0.7
-        - buildout
-        - buildout setup setup.py sdist bdist_wheel
         - pip install twine
         - twine upload --skip-existing dist/*
     variables:
         TWINE_USERNAME: $PYPI_USERNAME
         TWINE_PASSWORD: $PYPI_PASSWORD
-    only:
-        refs:
-            - tags
-    except:
-        variables:
-            - $PYPI_UPLOAD_DISABLED
-
-dist-3.8:
-    stage: dist
-    image: python:3.8
-    script:
-        - pip install pip==24.2 setuptools==68.0.0 zc.buildout==3.2.0 zc.recipe.egg==2.0.7
-        - buildout
-        - buildout setup setup.py bdist_wheel
-        - pip install twine
-        - twine upload --skip-existing dist/*
-    variables:
-        TWINE_USERNAME: $PYPI_USERNAME
-        TWINE_PASSWORD: $PYPI_PASSWORD
-    only:
-        refs:
-            - tags
-    except:
-        variables:
-            - $PYPI_UPLOAD_DISABLED
-
-dist-3.9:
-    stage: dist
-    image: python:3.9
-    script:
-        - pip install pip==24.2 setuptools==75.1.0 zc.buildout==4.1.12 zc.recipe.egg==3.0.0
-        - buildout
-        - buildout setup setup.py bdist_wheel
-        - pip install twine
-        - twine upload --skip-existing dist/*
-    variables:
-        TWINE_USERNAME: $PYPI_USERNAME
-        TWINE_PASSWORD: $PYPI_PASSWORD
-    only:
-        refs:
-            - tags
-    except:
-        variables:
-            - $PYPI_UPLOAD_DISABLED
-
-dist-3.10:
-    stage: dist
-    image: python:3.10
-    script:
-        - pip install pip==24.2 setuptools==75.1.0 zc.buildout==4.1.12 zc.recipe.egg==3.0.0
-        - buildout
-        - buildout setup setup.py bdist_wheel
-        - pip install twine
-        - twine upload --skip-existing dist/*
-    variables:
-        TWINE_USERNAME: $PYPI_USERNAME
-        TWINE_PASSWORD: $PYPI_PASSWORD
-    only:
-        refs:
-            - tags
-    except:
-        variables:
-            - $PYPI_UPLOAD_DISABLED
-
-dist-3.11:
-    stage: dist
-    image: python:3.11
-    script:
-        - pip install pip==24.2 setuptools==80.9.0 zc.buildout==4.1.12 zc.recipe.egg==3.0.0
-        - buildout
-        - buildout setup setup.py bdist_wheel
-        - pip install twine
-        - twine upload --skip-existing dist/*
-    variables:
-        TWINE_USERNAME: $PYPI_USERNAME
-        TWINE_PASSWORD: $PYPI_PASSWORD
-    only:
-        refs:
-            - tags
-    except:
-        variables:
-            - $PYPI_UPLOAD_DISABLED
-
-dist-3.12:
-    stage: dist
-    image: python:3.12
-    script:
-        - pip install pip==25.0.1 setuptools==80.9.0 zc.buildout==4.1.12 zc.recipe.egg==3.0.0
-        - buildout
-        - buildout setup setup.py bdist_wheel
-        - pip install twine
-        - twine upload --skip-existing dist/*
-    variables:
-        TWINE_USERNAME: $PYPI_USERNAME
-        TWINE_PASSWORD: $PYPI_PASSWORD
-    only:
-        refs:
-            - tags
-    except:
-        variables:
-            - $PYPI_UPLOAD_DISABLED
+    rules:
+        - if: '$PYPI_UPLOAD_DISABLED'
+          when: never
+        # only tagged releases: untagged commits get a local version
+        # (e.g. "3.0.1.dev3+gb84d37f60") which is rejected by PyPI
+        - if: '$CI_COMMIT_TAG'

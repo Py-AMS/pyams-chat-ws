@@ -1,6 +1,18 @@
 Changelog
 =========
 
+3.0.0
+-----
+ - updated Python support for versions 3.9 to 3.15
+ - migrated to PyAMS v3
+ - replaced JWT authentication provided in *Sec-WebSocket-Protocol* header by single-use
+   tickets provided in query string and stored in Redis by PyAMS_chat; user chat context is
+   provided by the ticket, so *ws_protocol*, *jwt_authority*, *jwt_header*, *context_url* and
+   *ssl_verify* settings, as well as *httpx* dependency, were removed
+ - unauthenticated connections are closed with 4401 code instead of receiving a *logout* message
+ - added *allowed_origins* setting (connections from other origins are closed with 4403 code)
+ - added periodic heartbeat messages (*heartbeat_interval* setting)
+
 2.0.2
 -----
  - removed principals IDs from notifications messages

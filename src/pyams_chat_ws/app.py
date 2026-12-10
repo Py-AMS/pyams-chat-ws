@@ -20,9 +20,9 @@ This module defines main chat server application.
 import asyncio
 import contextlib
 import json
+from datetime import datetime, timezone
 
 import async_timeout
-import httpx
 import redis
 from starlette.applications import Starlette
 from starlette.routing import Route, WebSocketRoute
@@ -34,6 +34,10 @@ from pyams_chat_ws.monitor import MonitorEndpoint
 
 
 __docformat__ = 'restructuredtext'
+
+
+DEFAULT_HEARTBEAT_INTERVAL = 30
+'''Default interval between heartbeat messages, in seconds (0 to disable)'''
 
 
 class ChatApp(Starlette):
@@ -57,13 +61,41 @@ class ChatApp(Starlette):
         ], lifespan=self.start_app)
 
     @contextlib.asynccontextmanager
-    async def start_app(self, app):
-        task = asyncio.create_task(self.start_chat())
+    async def start_app(self, app):  # pylint: disable=unused-argument
+        """Application lifespan handler"""
+        tasks = [asyncio.create_task(self.start_chat())]
+        interval = self.config.get('heartbeat_interval', DEFAULT_HEARTBEAT_INTERVAL)
+        if interval and (interval > 0):
+            tasks.append(asyncio.create_task(self.start_heartbeat(interval)))
         try:
             yield
         finally:
-            task.cancel()
-            await task
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def start_heartbeat(self, interval):
+        """Periodically send a heartbeat message to every session
+
+        This message keeps the connection alive through proxies, and allows clients to
+        detect a silently dropped connection (see MyAMS *api.wsHeartbeatTimeout* setting).
+        """
+        LOGGER.debug(f'>>> Starting heartbeat every {interval} seconds...')
+        while True:
+            await asyncio.sleep(interval)
+            message = {
+                'type': 'heartbeat',
+                'payload': {
+                    'timestamp': datetime.now(timezone.utc).isoformat()
+                }
+            }
+            async with self.sessions_lock:
+                sessions = list(self.sessions.values())
+            for session in sessions:
+                try:
+                    await session['ws'].send_json(message)
+                except Exception:  # pylint: disable=broad-except
+                    LOGGER.debug(f'  > heartbeat failed for {session["ws"].client}')
 
     async def start_chat(self):
         """Chat application starter"""
@@ -85,32 +117,23 @@ class ChatApp(Starlette):
                     pass
 
     async def add_session(self, ws: WebSocket):  # pylint: disable=invalid-name
-        """Add session from given websocket"""
-        context_url = self.config.get('context_url')
-        LOGGER.debug(f'>>> Adding new websocket session...')
+        """Add session from given websocket
+
+        The user chat context is provided by the authentication ticket.
+        """
+        LOGGER.debug('>>> Adding new websocket session...')
         LOGGER.debug(f'  > client: {ws.client}')
-        LOGGER.debug(f'  > context URL: {context_url}')
-        token = ws.user.access_token
-        LOGGER.debug(f'  > token: {token}')
-        async with httpx.AsyncClient(verify=self.config.get('ssl_verify', True)) as client:
-            result = await client.get(context_url, headers={
-                'Authorization': f'Bearer {token}',
-                'Content-type': 'application/json'
-            })
-            LOGGER.debug(f'  > got context: {result}')
-            if result.status_code != httpx.codes.OK:
-                return None
-            context = result.json()
-            LOGGER.debug(f'  > context data: {context}')
-            async with self.sessions_lock:
-                self.sessions[ws.client] = {
-                    'ws': ws,
-                    'host': ws.headers.get('origin'),
-                    'context': context,
-                    'principal_id': ws.user.username,
-                    'channels': [self.config.get('channel_name', "chat:main")]
-                }
-                LOGGER.debug(f'>>> users sessions count: {len(self.sessions)}')
+        context = ws.user.context
+        LOGGER.debug(f'  > context data: {context}')
+        async with self.sessions_lock:
+            self.sessions[ws.client] = {
+                'ws': ws,
+                'host': ws.headers.get('origin'),
+                'context': context,
+                'principal_id': ws.user.username,
+                'channels': [self.config.get('channel_name', "chat:main")]
+            }
+            LOGGER.debug(f'>>> users sessions count: {len(self.sessions)}')
 
     def drop_session(self, ws: WebSocket):  # pylint: disable=invalid-name
         """Drop session from given websocket"""
@@ -132,23 +155,28 @@ class ChatApp(Starlette):
             except ValueError:
                 return
         if message:
-            clean_message = message.copy()
-            principals = set(clean_message.pop('target', {}).get('principals', []))
+            payload = message.get('payload', None)
+            if not payload:
+                LOGGER.debug(f"  > skipping message with empty payload")
+                return
+            principals = set(message.get('recipients', {}).get('principals', []))
             if principals:
                 async with self.sessions_lock:
                     for session in self.sessions.values():
                         LOGGER.debug(f"  > checking session: {session}")
                         # don't send messages to other hosts
-                        if session['host'] != clean_message.get('host'):
+                        if session['host'] != message.get('host'):
+                            LOGGER.debug(f"   > skipping message for session {session['ws'].client} (host mismatch)")
                             continue
                         # don't send messages to message emitter
-                        if session['principal_id'] == clean_message.get('source', {}).pop('id', None):
+                        if session['principal_id'] == message.get('source', {}).get('id', None):
+                            LOGGER.debug(f"   > skipping message for session {session['ws'].client} (emitter)")
                             continue
                         # filter message targets
                         try:
                             if set(session['context']['principal']['principals']) & principals:
-                                LOGGER.debug(f"  > sending message: {clean_message}")
-                                await session['ws'].send_json(clean_message)
+                                LOGGER.debug(f"  > sending message: {payload}")
+                                await session['ws'].send_json(payload)
                         except KeyError:
                             continue
                 # update Redis notifications queue

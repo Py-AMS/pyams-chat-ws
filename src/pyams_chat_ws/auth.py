@@ -12,12 +12,21 @@
 
 """PyAMS_chat_ws.auth module
 
-This module provides JWT authentication backend.
+This module provides the ticket authentication backend.
+
+A websocket connection can't carry an *Authorization* header from a browser; the client
+first requests a short-lived, single-use ticket from the PyAMS application (using its JWT
+access token), and provides this ticket in the *ticket* query string parameter of the
+websocket URL.
+
+The PyAMS application stores the ticket in the shared Redis server, with the user chat
+context; the ticket is consumed atomically by this backend, so it can't be replayed.
 """
 
 # pylint: disable=logging-fstring-interpolation
 
-import httpx
+import json
+
 from starlette.authentication import AuthCredentials, AuthenticationBackend, SimpleUser
 from starlette.requests import HTTPConnection
 
@@ -27,47 +36,70 @@ from pyams_chat_ws import LOGGER
 __docformat__ = 'restructuredtext'
 
 
-class JWTUser(SimpleUser):
-    """JWT authenticated user"""
+DEFAULT_TICKET_PREFIX = 'chat:ws-ticket:'
+'''Default Redis key prefix of websocket tickets'''
 
-    def __init__(self, username: str, access_token: str):
+TICKET_PARAM = 'ticket'
+'''Query string parameter used to provide the websocket ticket'''
+
+MAX_TICKET_LENGTH = 256
+'''Maximum accepted ticket length'''
+
+
+class TicketUser(SimpleUser):
+    """Ticket authenticated user
+
+    The user chat context and origin host are provided by the ticket.
+    """
+
+    def __init__(self, username: str, context: dict, host: str = None):
         super().__init__(username)
-        self.access_token = access_token
+        self.context = context
+        self.host = host
 
 
-class JWTAuthenticationBackend(AuthenticationBackend):
-    """JWT authentication backend"""
+class TicketAuthenticationBackend(AuthenticationBackend):
+    """Websocket ticket authentication backend"""
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, redis):
         super().__init__()
         self.config = config
+        self.redis = redis
+        self.prefix = config.get('ticket_prefix', DEFAULT_TICKET_PREFIX)
 
-    async def authenticate(self, request: HTTPConnection):  # pylint: disable=arguments-renamed
-        """Request authentication"""
-        protocol = request.headers.get('sec-websocket-protocol')
-        if not protocol:
-            LOGGER.debug('No WebSocket security protocol, authentication refused!')
+    async def consume_ticket(self, ticket: str):
+        """Get and delete ticket data atomically from Redis"""
+        key = f'{self.prefix}{ticket}'
+        async with self.redis.pipeline(transaction=True) as pipe:
+            data, _ = await pipe.get(key).delete(key).execute()
+        return data
+
+    async def authenticate(self, conn: HTTPConnection):  # pylint: disable=arguments-renamed
+        """Connection authentication"""
+        ticket = conn.query_params.get(TICKET_PARAM)
+        if not ticket:
+            LOGGER.debug('No websocket ticket, authentication refused!')
             return None
-        proto, token = protocol.split()
-        if ',' in proto:
-            proto, _ = proto.split(',', 1)
-        if not proto.startswith(self.config.get('ws_protocol', 'accessToken')):
-            LOGGER.debug('Unknown security protocol, authentication refused!')
+        if len(ticket) > MAX_TICKET_LENGTH:
+            LOGGER.debug('Invalid websocket ticket, authentication refused!')
             return None
-        authority = self.config.get('jwt_authority')
-        LOGGER.debug(f'Checking JWT authority {authority}')
-        async with httpx.AsyncClient(verify=self.config.get('ssl_verify', True)) as client:
-            result = await client.get(authority, headers={
-                'Authorization': f'Bearer {token}',
-                'Content-type': 'application/json'
-            })
-            if result.status_code != httpx.codes.OK:
-                LOGGER.debug(f'JWT status code: {result.status_code}')
-                return None
-            username = result.json().get('sub')
-            if username:
-                LOGGER.debug(f'JWT username: {username}')
-                return AuthCredentials(['authenticated']), \
-                    JWTUser(username, token)
-        LOGGER.debug("Can't get valid credentials from authentication token!")
-        return None
+        data = await self.consume_ticket(ticket)
+        if not data:
+            LOGGER.debug('Unknown or expired websocket ticket, authentication refused!')
+            return None
+        try:
+            data = json.loads(data)
+            username = data['principal_id']
+        except (ValueError, TypeError, KeyError):
+            LOGGER.debug('Invalid websocket ticket data, authentication refused!')
+            return None
+        # a ticket is bound to the origin of the page which requested it
+        host = data.get('host')
+        origin = conn.headers.get('origin')
+        if host and (origin != host):
+            LOGGER.debug(f'Websocket origin {origin} doesn\'t match ticket host {host}, '
+                         f'authentication refused!')
+            return None
+        LOGGER.debug(f'Websocket ticket username: {username}')
+        return AuthCredentials(['authenticated']), \
+            TicketUser(username, data.get('context') or {}, host)
