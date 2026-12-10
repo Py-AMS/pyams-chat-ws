@@ -57,20 +57,20 @@ async def wait_for(predicate, timeout=3.0):
         await asyncio.sleep(0.01)
 
 
-class ChatAppTestCase(unittest.TestCase):
+class ChatAppTestCase(unittest.IsolatedAsyncioTestCase):
     """Chat application configuration test case"""
 
-    def test_default_routes(self):
+    async def test_default_routes(self):
         app = new_app()
         paths = [route.path for route in app.routes]
         self.assertEqual(paths, ['/monitor', '/ws/chat'])
 
-    def test_custom_routes(self):
+    async def test_custom_routes(self):
         app = new_app({'monitor_endpoint': '/status', 'ws_endpoint': '/ws'})
         paths = [route.path for route in app.routes]
         self.assertEqual(paths, ['/status', '/ws'])
 
-    def test_redis_client(self):
+    async def test_redis_client(self):
         with patch('redis.asyncio.from_url') as from_url:
             app = ChatApp({'redis_host': REDIS_URL})
         from_url.assert_called_once_with(REDIS_URL, encoding='utf-8',

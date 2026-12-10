@@ -4,6 +4,9 @@
 # resources are stored in the sources and packaged as is.
 #
 # Pipeline:
+#   - test    : Python tests (buildout + zc.recipe.testrunner)
+#               on Python 3.9 → 3.15
+#   - quality : SonarCloud analysis (Python coverage)
 #   - dist    : Python packaging (sdist + wheel) — all pipelines
 #   - deploy  : PyPI publishing with Twine — tags only
 #
@@ -11,8 +14,116 @@
 # (can be disabled via the `PYPI_UPLOAD_DISABLED` variable).
 
 stages:
+    - test
+    - quality
     - dist
     - deploy
+
+# ---------------------------------------------------------------------------
+# Sonar server settings: these default values can be overridden by project or
+# group CI/CD variables, or when running a pipeline manually, to use another
+# Sonar server (SonarQube) instead of SonarCloud.
+# `SONAR_ORGANIZATION` is only required by SonarCloud: set it to an empty value
+# to not provide the `sonar.organization` property.
+# ---------------------------------------------------------------------------
+variables:
+    SONAR_HOST_URL:
+        value: "https://sonarcloud.io"
+        description: "Sonar server URL (default: https://sonarcloud.io)"
+    SONAR_ORGANIZATION:
+        value: "pyams"
+        description: "Sonar organization key (SonarCloud only; leave empty for other Sonar servers)"
+
+# ---------------------------------------------------------------------------
+# Python unit tests for the `pyams_chat_ws` package, run on each supported
+# Python version (see `requires-python = ">=3.9"` in pyproject.toml).
+#
+# The tests can only be run after initializing an environment with `buildout`
+# (provided by the `zc.buildout` package), which generates the `bin/test` script
+# (`zc.recipe.testrunner` recipe from the `[test]` section of buildout.cfg).
+# The `eggs/` directory and the buildout cache are cached per Python version
+# to speed up subsequent runs.
+#
+# `bin/test` is run under `coverage` to generate `coverage.xml`
+# (Cobertura format, see `.coveragerc`) consumed by Sonar
+# (`sonar.python.coverage.reportPaths`).
+#
+# A coverage SVG badge (coverage/coverage.svg) is then generated with `anybadge`
+# from the total coverage rate. It is published with the artifacts, so it can be
+# used as a GitLab badge (job name of the reference Python version):
+#   %{gitlab_server}/%{project_path}/-/jobs/artifacts/%{default_branch}/raw/coverage/coverage.svg?job=test-python%3A%20%5B3.13%5D
+# ---------------------------------------------------------------------------
+test-python:
+    stage: test
+    image: python:${PYTHON_VERSION}
+    parallel:
+        matrix:
+            - PYTHON_VERSION: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    needs: []
+    cache:
+        key: "buildout-${PYTHON_VERSION}"
+        paths:
+            - eggs/
+            - .buildout-cache/
+    script:
+        - python -m pip install --upgrade pip setuptools
+        - pip install zc.buildout coverage anybadge
+        - mkdir -p eggs .buildout-cache
+        # zc.buildout 5.x (last release supporting Python 3.9) doesn't handle PEP 660
+        # editable installs: develop egg metadata must be generated into `src/`
+        - |
+            if python -c 'import sys; sys.exit(sys.version_info >= (3, 10))'; then
+                pip install hatchling hatch-vcs
+                python -c "from hatchling.build import prepare_metadata_for_build_wheel as p; print(p('src'))"
+            fi
+        - buildout -c buildout-ci.cfg buildout:eggs-directory=eggs buildout:download-cache=.buildout-cache
+        - coverage erase
+        - coverage run bin/test
+        - coverage report
+        - coverage xml
+        - mkdir -p coverage
+        - GLOBAL_COVER=$(coverage report --format=total)
+        - anybadge --label=Coverage --file=coverage/coverage.svg --value=$GLOBAL_COVER --overwrite coverage
+        - echo "Global tests coverage is $GLOBAL_COVER %"
+    coverage: '/^TOTAL\s+.*\s+([0-9.]+)%/'
+    artifacts:
+        when: always
+        paths:
+            - coverage.xml
+            - coverage/
+        expire_in: 1 week
+
+# ---------------------------------------------------------------------------
+# SonarCloud quality analysis, including Python test coverage
+# (coverage.xml from job `test-python`, Cobertura format, see the
+# `sonar.python.coverage.reportPaths` property in sonar-project.properties).
+# ---------------------------------------------------------------------------
+sonarcloud:
+    stage: quality
+    allow_failure: true
+    image:
+        name: sonarsource/sonar-scanner-cli:latest
+        entrypoint: [""]
+    variables:
+        SONAR_USER_HOME: "${CI_PROJECT_DIR}/.sonar"
+        GIT_DEPTH: "0"
+    cache:
+        key: "${CI_JOB_NAME}"
+        paths:
+            - .sonar/cache
+    dependencies:
+        - test-python
+    needs:
+        - job: test-python
+          artifacts: true
+    script:
+        - sonar-scanner -Dsonar.qualitygate.wait=true ${SONAR_ORGANIZATION:+-Dsonar.organization=$SONAR_ORGANIZATION}
+    rules:
+        - if: '$SONARCLOUD_DISABLED'
+          when: never
+        - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+        - if: '$CI_COMMIT_BRANCH == "master"'
+        - if: '$CI_COMMIT_TAG'
 
 # ---------------------------------------------------------------------------
 # Build the Python packages (sdist + wheel) on every pipeline.
@@ -22,7 +133,9 @@ stages:
 package:
     stage: dist
     image: python:3.13
-    needs: []
+    needs:
+        - job: test-python
+          artifacts: false
     script:
         - python -m pip install --upgrade pip
         - pip install build twine

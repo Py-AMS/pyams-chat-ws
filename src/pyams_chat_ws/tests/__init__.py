@@ -33,6 +33,22 @@ def new_redis(server):
     return fakeredis.FakeAsyncRedis(server=server, decode_responses=True)
 
 
+async def _create_lock():
+    return asyncio.Lock()
+
+
+def new_lock():
+    """Create a new asyncio lock
+
+    With Python 3.9, a lock can't be created without a current event loop.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_create_lock())
+    return asyncio.Lock()
+
+
 def new_app(config=None, server=None):
     """Create a chat application using a fake Redis server
 
@@ -43,7 +59,7 @@ def new_app(config=None, server=None):
     app = ChatApp(config)
     app.redis = new_redis(server or fakeredis.FakeServer())
     app.sessions = {}
-    app.sessions_lock = asyncio.Lock()
+    app.sessions_lock = new_lock()
     return app
 
 
@@ -54,7 +70,7 @@ def create_test_application(config=None, server=None):
     with patch('redis.asyncio.from_url', lambda *args, **kwargs: new_redis(server)):
         app = asyncio.run(create_application(config))
     app.sessions = {}
-    app.sessions_lock = asyncio.Lock()
+    app.sessions_lock = new_lock()
     return app
 
 
