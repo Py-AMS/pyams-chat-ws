@@ -120,13 +120,17 @@ class ChatApp(Starlette):
         """Add session from given websocket
 
         The user chat context is provided by the authentication ticket.
+
+        Sessions are indexed by websocket identity, and not by client address: several
+        connections can share the same address (for example behind a reverse proxy, where
+        the client port is not known).
         """
         LOGGER.debug('>>> Adding new websocket session...')
         LOGGER.debug(f'  > client: {ws.client}')
         context = ws.user.context
         LOGGER.debug(f'  > context data: {context}')
         async with self.sessions_lock:
-            self.sessions[ws.client] = {
+            self.sessions[id(ws)] = {
                 'ws': ws,
                 'host': ws.headers.get('origin'),
                 'context': context,
@@ -138,7 +142,7 @@ class ChatApp(Starlette):
     def drop_session(self, ws: WebSocket):  # pylint: disable=invalid-name
         """Drop session from given websocket"""
         LOGGER.debug(f'>>> dropping session for {ws.client}...')
-        self.sessions.pop(ws.client, None)
+        self.sessions.pop(id(ws), None)
 
     async def dispatch(self, message):
         """Dispatch received message"""
