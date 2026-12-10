@@ -41,7 +41,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = []
+test = [
+    "fakeredis",
+    "httpx",
+]
 
 [project.urls]
 Homepage = "https://pyams.readthedocs.io"

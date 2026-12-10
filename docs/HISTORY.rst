@@ -12,6 +12,7 @@ Changelog
  - unauthenticated connections are closed with 4401 code instead of receiving a *logout* message
  - added *allowed_origins* setting (connections from other origins are closed with 4403 code)
  - added periodic heartbeat messages (*heartbeat_interval* setting)
+ - added unit tests
 
 2.0.2
 -----
