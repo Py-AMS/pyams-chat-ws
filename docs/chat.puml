@@ -1,62 +1,121 @@
 @startuml
 'https://plantuml.com/sequence-diagram
 
-actor Client
-participant Worker
-participant App
-participant Chat
+title PyAMS chat — websocket connection, authentication and notifications
+
+actor User
+participant "Browser\n(MyAMS WebSocketManager)" as Client
+participant "PyAMS application\n(pyams_chat)" as App
+participant "Websocket server\n(pyams_chat_ws)" as Chat
 collections Redis
-participant JWT_auth
 
-group start
-    Chat -> Redis: subscribe()
-end
-
-group app
+group start (websocket server lifespan)
     autonumber 1.1
-    Client -> Worker: register('chat-ws.js')
-    Worker --> Client: [OK]
-    Client -> Worker: setConfig(endpoint, verifyRoute)
-    Worker --> Client: [OK]
+    Chat -> Redis: SUBSCRIBE channel_name ("chat:main")
+    Chat -> Chat: start heartbeat task (heartbeat_interval)
 end
 
-group auth
+group ticket
     autonumber 2.1
-    Worker -> App: GET /api/auth/token/verify
-    App -> JWT_auth: get_current_jwt_token(request)
-    JWT_auth --> App: {accessToken, refreshToken}
-    App --> Worker: {accessToken, refreshToken}
+    note over Client
+        A browser can't provide an Authorization header to a websocket:
+        a short-lived and single-use ticket is requested first,
+        using the JWT access token (silently refreshed if expired)
+    end note
+    Client -> App: GET /api/chat/ws-ticket\n(Authorization: Bearer <accessToken>, Origin)
+    App -> App: check_cors_origin()
+    alt not authenticated
+        App --> Client: 401 Unauthorized
+    else Redis not available
+        App --> Client: 503 Service Unavailable
+    else authenticated
+        App -> App: get_chat_context()\n{principal: {id, title, principals}, context}
+        App -> Redis: SET chat:ws-ticket:<ticket>\n{principal_id, host, context} EX ttl (30s)
+        App --> Client: {ticket, expires_in}
+    end
 end
 
 group connect
     autonumber 3.1
-    Worker -> Chat: new WebSocket('ws://', ['accessToken', accessToken])
-    Chat -> JWT_auth: get_claims()
-    JWT_auth --> Chat: [claims]
-    Chat -> App: get_context()
-    App --> Chat: {context}
-    Chat -> Chat: add_session(ws, context)
-    Chat --> Worker: [OK]
+    Client -> Chat: new WebSocket('wss://.../ws/chat?ticket=<ticket>') (Origin)
+    group TicketAuthenticationBackend.authenticate()
+        Chat -> Redis: MULTI GET + DEL chat:ws-ticket:<ticket>
+        Redis --> Chat: {principal_id, host, context}
+        note right of Chat
+            The ticket is consumed atomically and can't be replayed;
+            it is refused if missing, too long, unknown or expired,
+            invalid, or if connection Origin doesn't match ticket host
+        end note
+    end
+    Chat -> Client: accept()
+    alt Origin not in allowed_origins
+        Chat -> Client: close(4403)
+    else ticket refused
+        Chat -> Client: close(4401)
+        Client -> App: request a new ticket (see 2.1), if still authenticated
+    else ticket accepted
+        Chat -> Chat: add_session(ws)\n(indexed by websocket identity)
+        Client -> Client: emit "ws:connected"
+    end
+end
+
+group heartbeat
+    autonumber 4.1
+    loop every heartbeat_interval (default: 30s)
+        Chat -> Client: {type: "heartbeat", payload: {timestamp}}
+        Client -> Client: reset heartbeat timeout
+    end
+    note over Client
+        Without any message received within heartbeatTimeout,
+        the client closes the connection (4408) and reconnects
+    end note
 end
 
 group publish
     autonumber 5.1
     group action
-      Client -> App: (user action)
-      App <- App: (scheduler action)
+        User -> App: (user action)
+        App <- App: (scheduler action)
     end
-    App -> Redis: publish('channel', message)
-    Redis --> Chat: (sub)
-    Chat --> Client: (dispatch: message)
-    Chat -> Redis: lpush('cache')
+    App -> App: ChatMessage.send()\n(get_source(), get_recipients())
+    App -> Redis: PUBLISH channel_name\n{host, source, recipients, payload}
+    Redis --> Chat: (message)
+    Chat -> Chat: dispatch(message)
+    note right of Chat
+        A message is sent to a session only if it has the same host,
+        if its principal is not the message emitter, and if one of its
+        principals is in message recipients
+    end note
+    Chat -> Client: payload
+    Client -> Client: emit "ws:message"\n(desktop notification, unread counter)
+    Chat -> Redis: LPUSH + LTRIM <notifications_key>::<host>\n(notifications_length)
 end
 
 group notifications
+    autonumber 6.1
+    Client -> App: GET /api/chat/notifications/count?lastRead=<date>
+    App -> Redis: LRANGE <notifications_key>::<host> (by chunks)
+    Redis --> App: (messages list)
+    App --> Client: {unreadCount}
+    User -> Client: open notifications panel
+    Client -> App: GET /api/chat/notifications?limit=<n>&before=<date>
+    App -> Redis: LRANGE <notifications_key>::<host> (by chunks)
+    Redis --> App: (messages list)
+    App --> Client: {notifications, timestamp, next}
+end
+
+group disconnect
     autonumber 7.1
-    Client -> App: GET notifications.json
-    App -> Redis: lrange('cache')
-    Redis -> App: (messages list)
-    App -> Client: (JSON messages list)
+    alt connection closed or lost
+        Client -> Chat: (close)
+        Chat -> Chat: drop_session(ws)
+        Client -> Client: emit "ws:disconnected"
+        Client -> App: new ticket and connection, with backoff (see 2.1)
+    else login, logout or restored session ("auth:state-changed")
+        Client -> Chat: close(1000)
+        Chat -> Chat: drop_session(ws)
+        Client -> App: new ticket and connection, if authenticated (see 2.1)
+    end
 end
 
 @enduml
